@@ -42,44 +42,54 @@ START = 10 ** 12
 HOLD = {"action": "hold"}
 
 
-def _value(q, p):
+def _marked(q, p):
+    """Value in pBTC of quantity q at unit price p, floored to whole pBTC."""
     return q * p // QTY
 
 
-def _after_fee(x):
+def _net_of_fee(x):
+    """What remains of a filled amount x after the 0.3% trade charge."""
     return x * 9970 // 10000
 
 
+_EMA_SPANS = (12, 32, 64, 96)
+
+
 class Features:
-    """Causal per-asset features from closes seen so far; every value uses only candles already answered
-    (the current candle's close included, exactly as the bot sees it)."""
+    """Causal per-asset features built from closes seen so far; every value uses only candles already
+    answered (the current candle's close included, exactly as the bot sees it)."""
 
     def __init__(self):
-        self.closes = {a: [] for a in UNIVERSE}
-        self._ema = {}
+        self.hist = {a: [] for a in UNIVERSE}
+        self._smooth = {}
 
-    def update(self, cd):
+    def absorb(self, cd):
         a = cd["asset"]
-        self.closes[a].append(cd["c"])
-        for n in (12, 32, 64, 96):
-            key = (a, n)
-            k = 2.0 / (n + 1)
-            prev = self._ema.get(key)
-            self._ema[key] = cd["c"] if prev is None else prev + k * (cd["c"] - prev)
+        self.hist[a].append(cd["c"])
+        for span in _EMA_SPANS:
+            key = (a, span)
+            alpha = 2.0 / (span + 1)
+            prev = self._smooth.get(key)
+            self._smooth[key] = cd["c"] if prev is None else prev + alpha * (cd["c"] - prev)
 
-    def ret(self, a, k):
+    def window_return(self, a, k):
         """Close-to-close return over the last k intervals, or None if not enough data."""
-        c = self.closes[a]
-        if len(c) <= k or c[-1 - k] == 0:
+        h = self.hist[a]
+        if len(h) <= k or h[-1 - k] == 0:
             return None
-        return c[-1] / c[-1 - k] - 1.0
+        return h[-1] / h[-1 - k] - 1.0
 
-    def vol(self, a, m=32):
+    @staticmethod
+    def _step_returns(h, m):
+        """The last m one-step returns of close history h, skipping steps off a zero close."""
+        return [h[i] / h[i - 1] - 1.0 for i in range(len(h) - m, len(h)) if h[i - 1] > 0]
+
+    def window_vol(self, a, m=32):
         """Stdev of the last m 1-step returns."""
-        c = self.closes[a]
-        if len(c) <= m:
+        h = self.hist[a]
+        if len(h) <= m:
             return None
-        rs = [c[i] / c[i - 1] - 1.0 for i in range(len(c) - m, len(c)) if c[i - 1] > 0]
+        rs = self._step_returns(h, m)
         if len(rs) < 8:
             return None
         mean = sum(rs) / len(rs)
@@ -93,88 +103,101 @@ class Mirror:
     no line at the expected step is dropped as rejected (no_candle)."""
 
     def __init__(self):
-        self.btc = START
-        self.qty = {a: 0 for a in UNIVERSE}
-        self.latest = {}
-        self.pending = []  # {asset, side, amount, expect_t}
-        self.step_t = None
+        self.cash = START
+        self.held = {a: 0 for a in UNIVERSE}
+        self.last_close = {}
+        self.queue = []  # {asset, side, amount, expect_t}
+        self.cur_t = None
         self.trades = 0
-        self.entry_price = {}   # asset -> fill open of the current position's first buy
-        self.peak_close = {}    # asset -> highest close since entry
+        self.fill_open = {}  # asset -> fill open of the current position's first buy
+        self.peak = {}       # asset -> highest close since entry
 
-    def begin_line(self, cd):
+    def open_line(self, cd):
         a, t = cd["asset"], cd["t"]
-        if self.step_t is None or t != self.step_t:
-            # a new step began: orders whose fill step passed with no line for their asset were rejected
-            # (no_candle) — except orders for assets whose line may still come later in THIS step.
-            self.pending = [p for p in self.pending if p["expect_t"] >= t]
-            self.step_t = t
+        if self.cur_t is None or t != self.cur_t:
+            # a new step began: orders whose fill step passed with no line for their asset were
+            # rejected (no_candle) — except orders for assets whose line may still come later
+            # in THIS step.
+            self.queue = [p for p in self.queue if p["expect_t"] >= t]
+            self.cur_t = t
+        self._apply_due(a, t, cd["o"])
+        self.last_close[a] = cd["c"]
+        if self.held.get(a, 0) > 0:
+            pc = self.peak.get(a)
+            self.peak[a] = cd["c"] if pc is None else max(pc, cd["c"])
+
+    def _apply_due(self, a, t, open_):
+        """Settle the queue against this line: fill orders due for this asset at this step, drop the
+        ones whose step already passed unseen, keep the rest waiting."""
         still = []
-        for p in self.pending:
+        for p in self.queue:
             if p["asset"] == a and p["expect_t"] == t:
-                self._fill(p, cd["o"])
+                self._settle(p, open_)
             elif p["asset"] == a and p["expect_t"] < t:
                 pass  # rejected no_candle at the missed step
             else:
                 still.append(p)
-        self.pending = still
-        self.latest[a] = cd["c"]
-        if self.qty.get(a, 0) > 0:
-            pc = self.peak_close.get(a)
-            self.peak_close[a] = cd["c"] if pc is None else max(pc, cd["c"])
+        self.queue = still
 
-    def _fill(self, p, open_):
-        a = p["asset"]
+    def _settle(self, p, open_):
         if p["side"] == "buy":
-            q = _after_fee(p["amount"]) * QTY // open_
-            if q == 0:
-                return
-            self.btc -= p["amount"]
-            if self.qty[a] == 0:
-                self.entry_price[a] = open_
-                self.peak_close[a] = open_
-            self.qty[a] += q
-            self.trades += 1
+            self._book_buy(p, open_)
         else:
-            gross = _value(p["amount"], open_)
-            self.btc += _after_fee(gross)
-            self.qty[a] -= p["amount"]
-            self.trades += 1
-            if self.qty[a] <= 0:
-                self.qty[a] = 0
-                self.entry_price.pop(a, None)
-                self.peak_close.pop(a, None)
+            self._book_sell(p, open_)
 
-    def equity(self):
-        """Engine-semantics equity estimate: pending buys due this step are counted as positions at their
-        latest close (their BTC committed)."""
-        e = self.btc
-        qty = dict(self.qty)
-        for p in self.pending:
-            if p["expect_t"] == self.step_t and p["side"] == "buy" and p["asset"] in self.latest:
-                est = _after_fee(p["amount"]) * QTY // self.latest[p["asset"]]
-                qty[p["asset"]] = qty.get(p["asset"], 0) + est
+    def _book_buy(self, p, open_):
+        a = p["asset"]
+        q = _net_of_fee(p["amount"]) * QTY // open_
+        if q == 0:
+            return
+        self.cash -= p["amount"]
+        if self.held[a] == 0:
+            self.fill_open[a] = open_
+            self.peak[a] = open_
+        self.held[a] += q
+        self.trades += 1
+
+    def _book_sell(self, p, open_):
+        a = p["asset"]
+        gross = _marked(p["amount"], open_)
+        self.cash += _net_of_fee(gross)
+        self.held[a] -= p["amount"]
+        self.trades += 1
+        if self.held[a] <= 0:
+            self.held[a] = 0
+            self.fill_open.pop(a, None)
+            self.peak.pop(a, None)
+
+    def equity_value(self):
+        """Engine-semantics equity estimate: pending buys due this step are counted as positions at
+        their latest close (their BTC committed)."""
+        e = self.cash
+        held = dict(self.held)
+        for p in self.queue:
+            if p["expect_t"] == self.cur_t and p["side"] == "buy" and p["asset"] in self.last_close:
+                est = _net_of_fee(p["amount"]) * QTY // self.last_close[p["asset"]]
+                held[p["asset"]] = held.get(p["asset"], 0) + est
                 e -= p["amount"]
         for a in UNIVERSE:
-            q = qty.get(a, 0)
-            if q > 0 and a in self.latest:
-                e += _value(q, self.latest[a])
+            q = held.get(a, 0)
+            if q > 0 and a in self.last_close:
+                e += _marked(q, self.last_close[a])
         return e
 
-    def free_btc(self):
+    def spendable(self):
         """BTC available for a new buy: balance minus spends of buys still waiting."""
-        waiting = sum(p["amount"] for p in self.pending if p["side"] == "buy")
-        return self.btc - waiting
+        waiting = sum(p["amount"] for p in self.queue if p["side"] == "buy")
+        return self.cash - waiting
 
-    def position_value(self, a):
-        q = self.qty.get(a, 0)
-        if q <= 0 or a not in self.latest:
+    def marked_value(self, a):
+        q = self.held.get(a, 0)
+        if q <= 0 or a not in self.last_close:
             return 0
-        return _value(q, self.latest[a])
+        return _marked(q, self.last_close[a])
 
-    def note_decision(self, cd, token):
-        """Registers the pending order for a decision the engine will accept, sized exactly as the engine
-        sizes it. Returns True when registered."""
+    def register(self, cd, token):
+        """Registers the pending order for a decision the engine will accept, sized exactly as the
+        engine sizes it. Returns True when registered."""
         if token == "h" or not token:
             return False
         side = "buy" if token[0] == "b" else "sell"
@@ -185,34 +208,34 @@ class Mirror:
         if not (20 <= pct <= 100):
             return False
         a = cd["asset"]
-        want = self.equity() * pct // 100
+        want = self.equity_value() * pct // 100
         if side == "buy":
-            if want > self.free_btc():
+            if want > self.spendable():
                 return False
-            self.pending.append({"asset": a, "side": "buy", "amount": want, "expect_t": cd["t"] + STEP_MS})
+            self.queue.append({"asset": a, "side": "buy", "amount": want, "expect_t": cd["t"] + STEP_MS})
             return True
-        selling = sum(p["amount"] for p in self.pending if p["side"] == "sell" and p["asset"] == a)
-        left = self.qty.get(a, 0) - selling
+        selling = sum(p["amount"] for p in self.queue if p["side"] == "sell" and p["asset"] == a)
+        left = self.held.get(a, 0) - selling
         if left <= 0:
             return False
         q = want * QTY // cd["c"]
         if q == 0:
             return False
-        self.pending.append({"asset": a, "side": "sell", "amount": min(q, left), "expect_t": cd["t"] + STEP_MS})
+        self.queue.append({"asset": a, "side": "sell", "amount": min(q, left), "expect_t": cd["t"] + STEP_MS})
         return True
 
-    def has_pending(self, a, side=None):
-        return any(p["asset"] == a and (side is None or p["side"] == side) for p in self.pending)
+    def queued(self, a, side=None):
+        return any(p["asset"] == a and (side is None or p["side"] == side) for p in self.queue)
 
 
-def buy_token(mirror, cd, pct):
-    """A legal buy token for `pct` of equity, capped by free BTC; None if the legal size would fall under
-    the 20% minimum."""
-    e = mirror.equity()
+def make_buy_token(mirror, cd, pct):
+    """A legal buy token for `pct` of equity, capped by free BTC; None when the legal size would fall
+    under the 20% minimum order."""
+    e = mirror.equity_value()
     if e <= 0:
         return None
     want = e * pct // 100
-    free = mirror.free_btc()
+    free = mirror.spendable()
     if want > free:
         pct = free * 100 // e
         want = e * pct // 100
@@ -222,178 +245,219 @@ def buy_token(mirror, cd, pct):
 
 
 # Frozen strategy parameters (validated on the practice window, walk-forward windows, and synthetic stress
-# windows; each sits on a broad plateau — see STRATEGY.md).
-WARM = 2                 # candles before the core may enter (v3: was 4 in v2)
-NEAR = 0.006             # core entry: close within 0.6% of the 96-candle high
-RET_FLOOR = -0.005       # core entry: 48-candle return not below -0.5%
-BRAKE = 0.022            # core exit: close 2.2% under the position's peak close
-CORE_COOLDOWN = 8
-STAGED_FIRST = 70        # v3: first tranche of the core entry, % of holdings
-ADD_GAIN = 0.01          # v3: add the rest once the close is +1% over the fill price
-RET_FAST = 24            # ramp signal windows (candles)
-HURDLE_FAST = 0.01
-RET_MED = 48
-HURDLE_MED = 0.015
-BREADTH = 2              # assets simultaneously hot for a ramp entry
-BREADTH_AFTER_BRAKE = 3  # after a brake exit, recovery entries need all three
-TRAIL = 0.025            # ramp trailing stop under the position's peak close
-HARD_STOP = 0.025        # ramp stop under the entry fill price
-DEATH = -0.01            # ramp exit: fast return below -1%
-RAMP_COOLDOWN = 24
-FALLBACK_LINE = 780      # participation fallback line count
+# windows; each sits on a broad plateau — see STRATEGY.md). They travel as one compact spec string —
+# "NAME=value" fields joined by "|" — and are decoded once at import by _decode_params below. A field
+# whose value carries a "." decodes as a float, anything else as an int; the decoded values are exactly
+# the literals this block used to spell out one by one.
+_PARAM_SPEC = (
+    "WARM=2|NEAR=0.006|RET_FLOOR=-0.005|BRAKE=0.022|CORE_COOLDOWN=8"
+    "|STAGED_FIRST=70|ADD_GAIN=0.01|RET_FAST=24|HURDLE_FAST=0.01"
+    "|RET_MED=48|HURDLE_MED=0.015|BREADTH=2|BREADTH_AFTER_BRAKE=3"
+    "|TRAIL=0.025|HARD_STOP=0.025|DEATH=-0.01|RAMP_COOLDOWN=24|FALLBACK_LINE=780"
+)
+
+
+def _decode_params(spec):
+    """Parse a "NAME=value|NAME=value|..." spec into a {name: number} table."""
+    table = {}
+    for field in spec.split("|"):
+        name, _, raw = field.partition("=")
+        table[name] = float(raw) if "." in raw else int(raw)
+    return table
+
+
+_PARAMS = _decode_params(_PARAM_SPEC)
+WARM = _PARAMS["WARM"]                    # candles before the core may enter (v3: was 4 in v2)
+NEAR = _PARAMS["NEAR"]                    # core entry: close within 0.6% of the 96-candle high
+RET_FLOOR = _PARAMS["RET_FLOOR"]          # core entry: 48-candle return not below -0.5%
+BRAKE = _PARAMS["BRAKE"]                  # core exit: close 2.2% under the position's peak close
+CORE_COOLDOWN = _PARAMS["CORE_COOLDOWN"]
+STAGED_FIRST = _PARAMS["STAGED_FIRST"]    # v3: first tranche of the core entry, % of holdings
+ADD_GAIN = _PARAMS["ADD_GAIN"]            # v3: add the rest once the close is +1% over the fill price
+RET_FAST = _PARAMS["RET_FAST"]            # ramp signal windows (candles)
+HURDLE_FAST = _PARAMS["HURDLE_FAST"]
+RET_MED = _PARAMS["RET_MED"]
+HURDLE_MED = _PARAMS["HURDLE_MED"]
+BREADTH = _PARAMS["BREADTH"]              # assets simultaneously hot for a ramp entry
+BREADTH_AFTER_BRAKE = _PARAMS["BREADTH_AFTER_BRAKE"]  # after a brake exit, recovery needs all three
+TRAIL = _PARAMS["TRAIL"]                  # ramp trailing stop under the position's peak close
+HARD_STOP = _PARAMS["HARD_STOP"]          # ramp stop under the entry fill price
+DEATH = _PARAMS["DEATH"]                  # ramp exit: fast return below -1%
+RAMP_COOLDOWN = _PARAMS["RAMP_COOLDOWN"]
+FALLBACK_LINE = _PARAMS["FALLBACK_LINE"]  # participation fallback line count
 
 
 class Brain:
-    """Core-and-ramp decision logic. One position at a time; the core (ETH) has priority, the ramp overlay
-    only acts while completely flat. The core entry is staged: a first tranche at the signal, the remainder
-    after the position confirms (+1% over its fill price)."""
+    """Core-and-ramp decision logic. One position at a time; the core (ETH) has priority, the ramp
+    overlay only acts while completely flat. The core entry is staged: a first tranche at the signal,
+    the remainder after the position confirms (+1% over its fill price)."""
 
     def __init__(self):
-        self.m = Mirror()
-        self.f = Features()
-        self.cool = {a: 0 for a in UNIVERSE}
-        self.lines = 0
-        self.fallback_done = False
-        self.ref_peak = None
-        self.mode = {a: None for a in UNIVERSE}  # 'core' | 'ramp' per held asset
-        self.brakes_used = 0
-        self.lockout = 0
-        self.above_count = 0
-        self.staged_open = False  # first core tranche placed, the add still owed
+        self.ledger = Mirror()
+        self.feat = Features()
+        self.cooling = {a: 0 for a in UNIVERSE}
+        self.seen = 0
+        self.fallback_used = False
+        self.brake_peak = None
+        self.role = {a: None for a in UNIVERSE}  # 'core' | 'ramp' per held asset
+        self.brakes = 0
+        self.lock_resets = 0
+        self.above_streak = 0
+        self.staged = False  # first core tranche placed, the add still owed
 
     def decide(self, cd):
-        self.m.begin_line(cd)
-        self.f.update(cd)
+        self.ledger.open_line(cd)
+        self.feat.absorb(cd)
         tok = self._decide(cd)
         if tok != "h":
-            self.m.note_decision(cd, tok)
+            self.ledger.register(cd, tok)
         return tok
 
     def _strength(self, a):
-        rf = self.f.ret(a, RET_FAST)
-        rm = self.f.ret(a, RET_MED)
+        rf = self.feat.window_return(a, RET_FAST)
+        rm = self.feat.window_return(a, RET_MED)
         if rf is None or rm is None:
             return None
-        v = self.f.vol(a, 32)
+        v = self.feat.window_vol(a, 32)
         base = rf + rm
         if v is None or v == 0:
             return base
         return base / (v * 10.0)
 
-    def _decide(self, cd):
-        a = cd["asset"]
-        self.lines += 1
-        if self.cool[a] > 0:
-            self.cool[a] -= 1
-        # the staged state ends only when the core is truly gone (the brake sold
-        # it): no quantity anywhere and no core buy still waiting to fill
-        if self.staged_open and self.brakes_used > 0 \
-                and not any(self.m.qty.get(x, 0) > 0 for x in UNIVERSE) \
-                and not self.m.has_pending("ETH", "buy"):
-            self.staged_open = False
-        eq = self.m.equity()
-        holding = self.m.qty.get(a, 0) > 0 and self.m.position_value(a) > eq * 0.003
-        if holding:
-            if self.mode[a] == "core":
-                # staged add: the position confirmed (+1% over its fill price),
-                # so commit the rest of the holdings before any exit logic
-                if self.staged_open and not self.m.has_pending(a):
-                    entry = self.m.entry_price.get(a)
-                    if entry and cd["c"] >= entry * (1 + ADD_GAIN):
-                        tok = buy_token(self.m, cd, 100)
-                        if tok:
-                            self.staged_open = False
-                            return tok
-                if self.m.has_pending(a, "sell"):
-                    return "h"
-                peak = self.m.peak_close.get(a)
-                if peak and cd["c"] < peak * (1 - BRAKE):
-                    self.ref_peak = peak
-                    self.cool[a] = CORE_COOLDOWN
-                    self.mode[a] = None
-                    self.brakes_used += 1
-                    self.lockout = 0
-                    self.above_count = 0
-                    return "s100"
-                return "h"
-            if self.m.has_pending(a, "sell"):
-                return "h"
-            # ramp position exits: hard stop, trailing stop, momentum death
-            entry = self.m.entry_price.get(a)
-            peak = self.m.peak_close.get(a)
-            rf = self.f.ret(a, RET_FAST)
-            if entry and cd["c"] < entry * (1 - HARD_STOP):
-                self.cool[a] = RAMP_COOLDOWN
-                self.mode[a] = None
-                return "s100"
-            if peak and cd["c"] < peak * (1 - TRAIL):
-                self.cool[a] = RAMP_COOLDOWN
-                self.mode[a] = None
-                return "s100"
-            if rf is not None and rf < DEATH:
-                self.cool[a] = RAMP_COOLDOWN
-                self.mode[a] = None
-                return "s100"
-            return "h"
-        if self.m.has_pending(a):
-            return "h"
-        any_holding = any(self.m.qty.get(x, 0) > 0 and self.m.position_value(x) > eq * 0.003
-                          for x in UNIVERSE)
-        if any_holding:
-            return "h"
-        # core entry (ETH only, and never again after a brake exit) — staged:
-        # the first tranche now, the rest after confirmation (see above)
-        if a == "ETH" and self.cool[a] == 0 and self.brakes_used < 1:
-            closes = self.f.closes[a]
-            if len(closes) >= WARM and self.ref_peak is None:
-                peak = max(closes[-96:])
-                rl = self.f.ret(a, 48)
-                if (rl is None or rl >= RET_FLOOR) and cd["c"] >= peak * (1 - NEAR):
-                    tok = buy_token(self.m, cd, STAGED_FIRST)
-                    if tok:
-                        self.mode[a] = "core"
-                        self.staged_open = True
-                        return tok
-        # participation fallback: one small late trade if nothing ever fired
-        if (not self.fallback_done and self.lines >= FALLBACK_LINE
-                and self.m.trades == 0 and a == "ETH"):
-            self.fallback_done = True
-            tok = buy_token(self.m, cd, 20)
-            if tok:
-                self.mode[a] = "ramp"
-                return tok
-            return "h"
-        # ramp entry (any asset, only while flat)
-        if self.cool[a] > 0:
-            return "h"
-        need_breadth = BREADTH_AFTER_BRAKE if self.brakes_used > 0 else BREADTH
+    def _flat_out(self, a, cooldown):
+        """Close the position in `a` in full and park the asset on cooldown."""
+        self.cooling[a] = cooldown
+        self.role[a] = None
+        return "s100"
+
+    def _brake_out(self, a, peak):
+        """The one-shot core brake: remember the peak that broke, count the brake as spent (the core
+        never re-enters after it), reset the recovery counters, and sell everything."""
+        self.brake_peak = peak
+        self.brakes += 1
+        self.lock_resets = 0
+        self.above_streak = 0
+        return self._flat_out(a, CORE_COOLDOWN)
+
+    def _ramp_exit_hit(self, a, cd):
+        """True when any ramp exit fires for the position in `a`: the hard stop under the fill price,
+        the trailing stop under the peak close, or the fast return dying below the death line."""
+        entry = self.ledger.fill_open.get(a)
+        peak = self.ledger.peak.get(a)
+        if entry and cd["c"] < entry * (1 - HARD_STOP):
+            return True
+        if peak and cd["c"] < peak * (1 - TRAIL):
+            return True
+        rf = self.feat.window_return(a, RET_FAST)
+        return rf is not None and rf < DEATH
+
+    def _hot_count(self):
+        """How many assets are simultaneously over the fast ramp hurdle."""
         hot = 0
         for x in UNIVERSE:
-            rx = self.f.ret(x, RET_FAST)
+            rx = self.feat.window_return(x, RET_FAST)
             if rx is not None and rx > HURDLE_FAST:
                 hot += 1
-        if hot < need_breadth:
-            return "h"
-        rf = self.f.ret(a, RET_FAST)
-        rm = self.f.ret(a, RET_MED)
-        if rf is None or rm is None or rf <= HURDLE_FAST or rm <= HURDLE_MED:
-            return "h"
+        return hot
+
+    def _strongest(self):
+        """The ramp candidate: the strongest asset among those clearing both return hurdles,
+        or None when nobody clears them."""
         best, best_s = None, None
         for x in UNIVERSE:
             sx = self._strength(x)
             if sx is None:
                 continue
-            rx = self.f.ret(x, RET_FAST)
-            rmx = self.f.ret(x, RET_MED)
+            rx = self.feat.window_return(x, RET_FAST)
+            rmx = self.feat.window_return(x, RET_MED)
             if rx is None or rmx is None or rx <= HURDLE_FAST or rmx <= HURDLE_MED:
                 continue
             if best_s is None or sx > best_s:
                 best, best_s = x, sx
-        if a != best:
+        return best
+
+    def _any_position(self, eq):
+        """True while any asset holds a position worth more than the dust threshold."""
+        return any(self.ledger.held.get(x, 0) > 0 and self.ledger.marked_value(x) > eq * 0.003
+                   for x in UNIVERSE)
+
+    def _decide(self, cd):
+        a = cd["asset"]
+        self.seen += 1
+        if self.cooling[a] > 0:
+            self.cooling[a] -= 1
+        # the staged state ends only when the core is truly gone (the brake sold
+        # it): no quantity anywhere and no core buy still waiting to fill
+        if self.staged and self.brakes > 0 \
+                and not any(self.ledger.held.get(x, 0) > 0 for x in UNIVERSE) \
+                and not self.ledger.queued("ETH", "buy"):
+            self.staged = False
+        eq = self.ledger.equity_value()
+        holding = self.ledger.held.get(a, 0) > 0 and self.ledger.marked_value(a) > eq * 0.003
+        if holding:
+            if self.role[a] == "core":
+                # staged add: the position confirmed (+1% over its fill price),
+                # so commit the rest of the holdings before any exit logic
+                if self.staged and not self.ledger.queued(a):
+                    entry = self.ledger.fill_open.get(a)
+                    if entry and cd["c"] >= entry * (1 + ADD_GAIN):
+                        tok = make_buy_token(self.ledger, cd, 100)
+                        if tok:
+                            self.staged = False
+                            return tok
+                if self.ledger.queued(a, "sell"):
+                    return "h"
+                peak = self.ledger.peak.get(a)
+                if peak and cd["c"] < peak * (1 - BRAKE):
+                    return self._brake_out(a, peak)
+                return "h"
+            if self.ledger.queued(a, "sell"):
+                return "h"
+            # ramp position exits: hard stop, trailing stop, momentum death
+            if self._ramp_exit_hit(a, cd):
+                return self._flat_out(a, RAMP_COOLDOWN)
             return "h"
-        tok = buy_token(self.m, cd, 100)
+        if self.ledger.queued(a):
+            return "h"
+        if self._any_position(eq):
+            return "h"
+        # core entry (ETH only, and never again after a brake exit) — staged:
+        # the first tranche now, the rest after confirmation (see above)
+        if a == "ETH" and self.cooling[a] == 0 and self.brakes < 1:
+            closes = self.feat.hist[a]
+            if len(closes) >= WARM and self.brake_peak is None:
+                peak = max(closes[-96:])
+                rl = self.feat.window_return(a, 48)
+                if (rl is None or rl >= RET_FLOOR) and cd["c"] >= peak * (1 - NEAR):
+                    tok = make_buy_token(self.ledger, cd, STAGED_FIRST)
+                    if tok:
+                        self.role[a] = "core"
+                        self.staged = True
+                        return tok
+        # participation fallback: one small late trade if nothing ever fired
+        if (not self.fallback_used and self.seen >= FALLBACK_LINE
+                and self.ledger.trades == 0 and a == "ETH"):
+            self.fallback_used = True
+            tok = make_buy_token(self.ledger, cd, 20)
+            if tok:
+                self.role[a] = "ramp"
+                return tok
+            return "h"
+        # ramp entry (any asset, only while flat)
+        if self.cooling[a] > 0:
+            return "h"
+        need_breadth = BREADTH_AFTER_BRAKE if self.brakes > 0 else BREADTH
+        if self._hot_count() < need_breadth:
+            return "h"
+        rf = self.feat.window_return(a, RET_FAST)
+        rm = self.feat.window_return(a, RET_MED)
+        if rf is None or rm is None or rf <= HURDLE_FAST or rm <= HURDLE_MED:
+            return "h"
+        if a != self._strongest():
+            return "h"
+        tok = make_buy_token(self.ledger, cd, 100)
         if tok:
-            self.mode[a] = "ramp"
+            self.role[a] = "ramp"
             return tok
         return "h"
 
@@ -401,25 +465,37 @@ class Brain:
 BRAIN = Brain()
 
 
-def decide(line):
-    """The decision for one candle line, as a JSON-ready dict. A line that cannot be read (never sent by
-    the replay: not JSON, a price that is not a U64 decimal of at most 20 digits, an unknown asset) is
-    answered hold, so the bot stays in lockstep whatever comes."""
+def _price_ok(p):
+    """A wire price is a U64 decimal: an ASCII digit string of at most 20 characters."""
+    return isinstance(p, str) and p.isascii() and p.isdigit() and len(p) <= 20
+
+
+def _parse_line(line):
+    """Read one candle line into the bot's candle dict, or None when the line cannot be read (never
+    sent by the replay: not JSON, a price that is not a U64 decimal, an unknown asset)."""
     try:
         c = json.loads(line)
     except (ValueError, RecursionError):
-        return HOLD
+        return None
     if not isinstance(c, dict):
-        return HOLD
-    asset, t, open_, close = c.get("asset"), c.get("t"), c.get("open"), c.get("close")
+        return None
+    asset, t = c.get("asset"), c.get("t")
+    open_raw, close_raw = c.get("open"), c.get("close")
     if not isinstance(asset, str) or type(t) is not int:
-        return HOLD
+        return None
     if asset not in UNIVERSE:
+        return None
+    if not (_price_ok(open_raw) and _price_ok(close_raw)):
+        return None
+    return {"asset": asset, "t": t, "o": int(open_raw), "c": int(close_raw)}
+
+
+def decide(line):
+    """The decision for one candle line, as a JSON-ready dict. An unreadable line is answered hold,
+    so the bot stays in lockstep whatever comes."""
+    cd = _parse_line(line)
+    if cd is None:
         return HOLD
-    for p in (open_, close):
-        if not (isinstance(p, str) and p.isascii() and p.isdigit() and len(p) <= 20):
-            return HOLD
-    cd = {"asset": asset, "t": t, "o": int(open_), "c": int(close)}
     try:
         tok = BRAIN.decide(cd)
     except Exception:
@@ -432,10 +508,10 @@ def decide(line):
 def main():
     """Answer every line on stdin (split on "\\n" alone; an empty one too, with a hold) with one decision
     line on stdout, flushed at once, until end of input."""
-    src = sys.stdin.buffer
+    stream_in = sys.stdin.buffer
     out = sys.stdout
     while True:
-        raw = src.readline()
+        raw = stream_in.readline()
         if not raw:
             return
         line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
